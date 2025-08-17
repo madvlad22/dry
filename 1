@@ -1,0 +1,327 @@
+/*
+  DryBox Controller — AHT10 (Tair/RH) + NTC (Tntc), стабілізація по NTC
+  Меню з прокруткою (5 рядків), без мерехтіння, показ «Left:» у MANUAL
+
+  TFT ST7735 1.44" SPI: VCC 5V, GND, SCK D13, MOSI D11, CS D7, DC D6, RST D5
+  Backlight (BL- via 2N3904): D3 (PWM)
+  AHT10 (I2C): SDA A4, SCL A5 (addr 0x38)
+  NTC 10k (B3950): A0; +5V--[10k]--o--NTC→GND, A0 до вузла "o"
+  Heater: D9 (через AOD4184A), Fan: D10 (PWM), BTN1: D2 (Next), BTN2: D8 (Edit/OK)
+*/
+
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7735.h>
+#include <Adafruit_AHTX0.h>
+#include <EEPROM.h>
+#include <Wire.h>
+#include <math.h>
+
+// ---------- Піни ----------
+#define TFT_CS     7
+#define TFT_RST    5
+#define TFT_DC     6
+#define BL_PIN     3
+#define HEATER_PIN 9
+#define FAN_PIN    10
+#define BTN1       2
+#define BTN2       8
+#define PIN_NTC    A0
+
+Adafruit_ST7735 tft = Adafruit_ST7735(TFT_CS, TFT_DC, TFT_RST);
+Adafruit_AHTX0  aht;
+
+// ---------- Конфіг/EEPROM ----------
+struct Settings {
+  uint8_t autoMode   = 1;   // 1=AUTO, 0=MANUAL
+  uint8_t targetHum  = 25;  // 0..40 %
+  uint8_t targetTemp = 60;  // 40..70 °C (по NTC)
+  uint8_t fanPct     = 50;  // 0..100 %
+  uint8_t brightness = 90;  // 0..100 %
+  uint8_t manualHours= 2;   // 1..24 год
+};
+Settings cfg;
+const int EE_ADDR = 0;
+
+// ---------- Меню з прокруткою ----------
+int menuIndex = 0;
+const int MENU_N = 7;
+const char* menuNames[MENU_N] = {
+  "Mode",
+  "Target Humidity",
+  "Target Temp (C)",
+  "Fan Power",
+  "Brightness",
+  "Manual Time",
+  "Save & Exit"
+};
+const int MENU_VISIBLE = 5;
+int menuStart = 0;
+const int MENU_TOP_Y = 86;
+const int MENU_ROW_H = 8;
+
+// ---------- Стан/таймер/UI ----------
+unsigned long lastUpdate = 0;
+const unsigned long UI_INTERVAL = 120; // ~8 Гц
+unsigned long manualStart = 0;
+bool manualActive = false;
+
+// кеш значень для «без миготіння»
+int  prevTair = -1000;
+int  prevRH   = -1000;
+int  prevTntc = -1000;
+int  prevMode = -1;
+bool prevHeater = false;
+int  prevMenuIndex = -1;
+int  prevMenuStart = -1;
+long prevRemainSec = -1; // для рядка Left:
+
+// ---------- Утиліти ----------
+uint8_t pct2pwm(uint8_t p){ if(p>100)p=100; return map(p,0,100,0,255); }
+void   setHeater(bool on){ digitalWrite(HEATER_PIN, on?HIGH:LOW); }
+void   setFanPct(uint8_t p){ analogWrite(FAN_PIN, pct2pwm(p)); }
+void   setBrightness(uint8_t p){ analogWrite(BL_PIN, pct2pwm(p)); }
+
+void saveCfg(){ EEPROM.put(EE_ADDR, cfg); }
+void loadCfg(){
+  EEPROM.get(EE_ADDR, cfg);
+  if (cfg.targetHum>40 || cfg.targetTemp<40 || cfg.targetTemp>70 ||
+      cfg.fanPct>100 || cfg.brightness>100 ||
+      cfg.manualHours<1 || cfg.manualHours>24) {
+    cfg = Settings(); saveCfg();
+  }
+}
+
+// NTC 10k B3950 → °C
+float readNTC_C(){
+  int adc = analogRead(PIN_NTC);
+  if (adc<=0)   adc=1;
+  if (adc>=1023) adc=1022;
+  const float Rpull = 10000.0;
+  float Rntc = Rpull * ((float)adc / (1023.0 - adc));
+  const float R0=10000.0, B=3950.0, T0=298.15;
+  float invT = 1.0/T0 + (1.0/B)*log(Rntc/R0);
+  return (1.0/invT) - 273.15;
+}
+
+// друк тексту з фоном (без очистки прямокутників)
+void printAt(int x,int y,const String& s,uint16_t fg=ST77XX_WHITE,uint16_t bg=ST77XX_BLACK){
+  tft.setCursor(x,y);
+  tft.setTextColor(fg,bg);
+  tft.print(s);
+}
+
+// «значення в дужках» для меню
+String menuValueText(int idx){
+  switch(idx){
+    case 0: return String("[") + (cfg.autoMode ? "AUTO" : "MANUAL") + "]";
+    case 1: return String("[" + String((int)cfg.targetHum) + "%]");
+    case 2: return String("[" + String((int)cfg.targetTemp) + "C]");
+    case 3: return String("[" + String((int)cfg.fanPct) + "%]");
+    case 4: return String("[" + String((int)cfg.brightness) + "%]");
+    case 5: return String("[" + String((int)cfg.manualHours) + "h]");
+    default: return "[OK]";
+  }
+}
+
+// статичні частини
+void drawStaticUI(){
+  tft.fillScreen(ST77XX_BLACK);
+  tft.setTextSize(1);
+  printAt(0,0,"DryBox", ST77XX_YELLOW);
+
+  printAt(0,12,"Tair:",   ST77XX_WHITE); // AHT10
+  printAt(0,24,"RH:",     ST77XX_WHITE); // AHT10
+  printAt(0,36,"Tntc:",   ST77XX_WHITE); // NTC
+  printAt(0,48,"Mode:",   ST77XX_WHITE);
+  printAt(0,60,"Heater:", ST77XX_WHITE);
+  printAt(0,70,"Left:",   ST77XX_WHITE); // НОВЕ: місце під таймер MANUAL
+
+  printAt(0,74,"MENU", ST77XX_CYAN);
+}
+
+// оновлення live-полів
+void updateLiveFields(int Tair, int RH, int Tntc, bool heater){
+  if (Tair != prevTair){
+    printAt(34,12, String(Tair) + "C   ");
+    prevTair = Tair;
+  }
+  if (RH != prevRH){
+    printAt(28,24, String(RH) + "%   ");
+    prevRH = RH;
+  }
+  if (Tntc != prevTntc){
+    printAt(34,36, String(Tntc) + "C   ");
+    prevTntc = Tntc;
+  }
+  if ((int)cfg.autoMode != prevMode){
+    printAt(40,48, cfg.autoMode ? "AUTO   " : "MANUAL ");
+    prevMode = cfg.autoMode;
+  }
+  if (heater != prevHeater){
+    printAt(56,60, heater ? "ON  " : "OFF ");
+    prevHeater = heater;
+  }
+}
+
+// формат часу для рядка Left:
+String fmtRemain(unsigned long sec){
+  unsigned long h = sec/3600UL;
+  unsigned long m = (sec%3600UL)/60UL;
+  unsigned long s = sec%60UL;
+  char buf[12];
+  if (h<100) {
+    snprintf(buf,sizeof(buf),"%02lu:%02lu:%02lu",h,m,s);
+  } else {
+    // дуже довгі інтервали навряд чи, але на всяк
+    snprintf(buf,sizeof(buf),"%luh",h);
+  }
+  return String(buf);
+}
+
+// показ/очистка рядка Left:
+void updateLeftLine(bool show, unsigned long remainSec){
+  if (!show){
+    // очистити поле
+    printAt(36,70,"           "); // 11 пробілів
+    prevRemainSec = -1;
+    return;
+  }
+  if ((long)remainSec != prevRemainSec){
+    printAt(36,70, fmtRemain(remainSec) + " ");
+    prevRemainSec = (long)remainSec;
+  }
+}
+
+// ПРОКРУТКА: втримати індекс у вікні
+void ensureMenuWindow(){
+  if (menuIndex < menuStart) menuStart = menuIndex;
+  if (menuIndex >= menuStart + MENU_VISIBLE) menuStart = menuIndex - (MENU_VISIBLE - 1);
+  if (menuStart < 0) menuStart = 0;
+  if (menuStart > max(0, MENU_N - MENU_VISIBLE)) menuStart = max(0, MENU_N - MENU_VISIBLE);
+}
+
+// список меню з прокруткою
+void drawMenuList(bool force=false){
+  ensureMenuWindow();
+  if (!force && menuStart==prevMenuStart && menuIndex==prevMenuIndex) return;
+
+  for(int i=0;i<MENU_VISIBLE;i++){
+    int idx = menuStart + i;
+    int y = MENU_TOP_Y + i*MENU_ROW_H;
+    printAt(0, y, "                         "); // «очистка»
+    if (idx < MENU_N){
+      uint16_t fg = (idx==menuIndex)? ST77XX_YELLOW : ST77XX_WHITE;
+      printAt(0,  y, String(menuNames[idx]), fg);
+      printAt(92, y, menuValueText(idx) + "   ", fg);
+    }
+  }
+  prevMenuIndex = menuIndex;
+  prevMenuStart = menuStart;
+}
+
+void nextItem(){ menuIndex = (menuIndex + 1) % MENU_N; ensureMenuWindow(); }
+
+void changeValue(int idx){
+  switch(idx){
+    case 0: cfg.autoMode = !cfg.autoMode; if (!cfg.autoMode){ manualStart=millis(); manualActive=true; prevRemainSec=-1; } break;
+    case 1: cfg.targetHum = (cfg.targetHum+3); if(cfg.targetHum>40) cfg.targetHum=0; break;
+    case 2: cfg.targetTemp = (cfg.targetTemp<70)? cfg.targetTemp+1 : 40; break;
+    case 3: cfg.fanPct = (cfg.fanPct+10); if(cfg.fanPct>100) cfg.fanPct=0; setFanPct(cfg.fanPct); break;
+    case 4: cfg.brightness = (cfg.brightness+10); if(cfg.brightness>100) cfg.brightness=10; setBrightness(cfg.brightness); break;
+    case 5: cfg.manualHours = (cfg.manualHours%24)+1; if(!cfg.autoMode){ manualStart=millis(); manualActive=true; prevRemainSec=-1; } break;
+    case 6: /* Save & Exit */ break;
+  }
+  saveCfg();
+  drawMenuList(true);
+}
+
+// --------- Контроль ---------
+bool autoControl(int& Tair,int& RH,int& Tntc){
+  sensors_event_t hum, temp;
+  aht.getEvent(&hum, &temp);
+  Tair = (int)temp.temperature;
+  RH   = (int)hum.relative_humidity;
+  Tntc = (int)round(readNTC_C());
+
+  bool heatOn = (RH > cfg.targetHum) && (Tntc < cfg.targetTemp);
+  setHeater(heatOn);
+  setFanPct( heatOn ? max((int)cfg.fanPct, 60) : 0 );
+  return heatOn;
+}
+
+bool manualControl(int& Tair,int& RH,int& Tntc, unsigned long &remainOut){
+  sensors_event_t hum, temp;
+  aht.getEvent(&hum, &temp);
+  Tair = (int)temp.temperature;
+  RH   = (int)hum.relative_humidity;
+  Tntc = (int)round(readNTC_C());
+
+  if (!manualActive){ manualStart=millis(); manualActive=true; prevRemainSec=-1; }
+
+  unsigned long elapsed = (millis() - manualStart)/1000UL;
+  unsigned long total   = (unsigned long)cfg.manualHours * 3600UL;
+  bool timeLeft = (elapsed < total);
+  remainOut = timeLeft ? (total - elapsed) : 0UL;
+
+  bool heatOn = timeLeft && (Tntc < cfg.targetTemp);
+  setHeater(heatOn);
+  setFanPct( heatOn ? cfg.fanPct : 0 );
+  return heatOn;
+}
+
+// ---------- Setup / Loop ----------
+void setup(){
+  pinMode(BTN1, INPUT_PULLUP);
+  pinMode(BTN2, INPUT_PULLUP);
+  pinMode(HEATER_PIN, OUTPUT);
+  pinMode(FAN_PIN, OUTPUT);
+  pinMode(BL_PIN, OUTPUT);
+  pinMode(PIN_NTC, INPUT);
+
+  setHeater(false);
+  setFanPct(0);
+  setBrightness(90);
+
+  tft.initR(INITR_144GREENTAB); // якщо білий екран — INITR_144REDTAB
+  tft.setRotation(0);
+  tft.setTextSize(1);
+
+  Wire.begin();
+  aht.begin();
+
+  loadCfg();
+  setBrightness(cfg.brightness);
+
+  drawStaticUI();
+  drawMenuList(true);
+
+  prevTair = prevRH = prevTntc = -1000;
+  prevMode = -1; prevHeater=false;
+  prevMenuIndex = -1; prevMenuStart=-1; prevRemainSec=-1;
+
+  if (!cfg.autoMode){ manualStart=millis(); manualActive=true; }
+}
+
+void loop(){
+  if (digitalRead(BTN1)==LOW){ delay(150); nextItem(); drawMenuList(); }
+  if (digitalRead(BTN2)==LOW){ delay(150); changeValue(menuIndex); }
+
+  if (millis() - lastUpdate > UI_INTERVAL){
+    lastUpdate = millis();
+
+    int Tair=prevTair, RH=prevRH, Tntc=prevTntc;
+    bool heater=false;
+
+    if (cfg.autoMode){
+      heater = autoControl(Tair,RH,Tntc);
+      updateLeftLine(false, 0); // сховати «Left:» в AUTO
+    } else {
+      unsigned long remain=0;
+      heater = manualControl(Tair,RH,Tntc, remain);
+      updateLeftLine(true, remain); // показати «Left: HH:MM:SS»
+    }
+
+    updateLiveFields(Tair, RH, Tntc, heater);
+    drawMenuList(); // прокрутка/виділення при потребі
+  }
+}
